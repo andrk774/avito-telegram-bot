@@ -67,11 +67,12 @@ const (
 )
 
 var (
-	dir        = mustDir()
-	topicsFile = filepath.Join(dir, "topics.json")
-	stateFile  = filepath.Join(dir, "state.json")
-	botToken   = strings.TrimSpace(os.Getenv("BOT_TOKEN"))
-	avitoProxy = strings.TrimSpace(os.Getenv("AVITO_PROXY"))
+	dir         = mustDir()
+	topicsFile  = filepath.Join(dir, "topics.json")
+	stateFile   = filepath.Join(dir, "state.json")
+	ownerChatID = strings.TrimSpace(os.Getenv("OWNER_CHAT_ID"))
+	botToken    = strings.TrimSpace(os.Getenv("BOT_TOKEN"))
+	avitoProxy  = strings.TrimSpace(os.Getenv("AVITO_PROXY"))
 )
 
 func mustDir() string {
@@ -94,6 +95,8 @@ func genID() string {
 // ---------------------------------------------------------------------------
 
 type Store struct {
+	scanMu   sync.Mutex
+	Pending  []pendingNotification `json:"pending,omitempty"`
 	mu       sync.Mutex
 	Prices   map[string]map[string]int `json:"prices"`   // topicID -> itemID -> последняя цена (-1 если неизвестна)
 	Topics   []Topic                   `json:"topics"`   // актуальный список тем
@@ -110,13 +113,17 @@ func openStore(path string) *Store {
 		path:     path,
 	}
 	if data, err := os.ReadFile(path); err == nil {
-		_ = json.Unmarshal(data, s)
+		if err := json.Unmarshal(data, s); err != nil {
+			panic("invalid state.json: " + err.Error())
+		}
 		if s.Prices == nil {
 			s.Prices = map[string]map[string]int{}
 		}
 		if s.Settings == nil {
 			s.Settings = map[string]string{}
 		}
+	} else if !os.IsNotExist(err) {
+		panic(err)
 	}
 	return s
 }
@@ -125,10 +132,11 @@ func (s *Store) save() { // вызывать под s.mu
 	tmp := s.path + ".tmp"
 	data, _ := json.MarshalIndent(s, "", "  ")
 	if err := os.WriteFile(tmp, data, 0o644); err != nil {
-		log.Printf("state: %v", err)
-		return
+		panic(err)
 	}
-	_ = os.Rename(tmp, s.path)
+	if err := os.Rename(tmp, s.path); err != nil {
+		panic(err)
+	}
 }
 
 func (s *Store) getSetting(k string) string {
@@ -138,6 +146,8 @@ func (s *Store) getSetting(k string) string {
 }
 
 func (s *Store) setSetting(k, v string) {
+	s.scanMu.Lock()
+	defer s.scanMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.Settings[k] = v
@@ -160,6 +170,8 @@ func (s *Store) interval() int {
 }
 
 func (s *Store) addTopic(t Topic) {
+	s.scanMu.Lock()
+	defer s.scanMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.Topics = append(s.Topics, t)
@@ -168,6 +180,8 @@ func (s *Store) addTopic(t Topic) {
 
 // delTopic удаляет тему по ID, возвращает её имя и успех.
 func (s *Store) delTopic(id string) (string, bool) {
+	s.scanMu.Lock()
+	defer s.scanMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for i, t := range s.Topics {
@@ -184,7 +198,7 @@ func (s *Store) delTopic(id string) (string, bool) {
 func (s *Store) seedIfEmpty() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if len(s.Topics) > 0 {
+	if s.Topics != nil {
 		return
 	}
 	data, err := os.ReadFile(topicsFile)
@@ -198,6 +212,7 @@ func (s *Store) seedIfEmpty() {
 	if sc.IntervalSeconds >= minInterval {
 		s.Interval = sc.IntervalSeconds
 	}
+	s.Topics = []Topic{}
 	for _, t := range sc.Topics {
 		if t.ID == "" {
 			t.ID = genID()
@@ -257,7 +272,7 @@ var httpClient = func() *http.Client {
 			tr.Proxy = http.ProxyURL(pu)
 		}
 	}
-	return &http.Client{Timeout: reqTimeout, Transport: tr}
+	return &http.Client{Timeout: reqTimeout, Transport: tr, CheckRedirect: avitoRedirect}
 }()
 
 var (
@@ -386,6 +401,9 @@ func looksBlocked(status int, body string) bool {
 }
 
 func fetch(ctx context.Context, raw string) (string, bool) {
+	if !validAvitoURL(raw) {
+		return "", false
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, raw, nil)
 	if err != nil {
 		return "", false
@@ -420,12 +438,14 @@ type tgResp struct {
 	Result json.RawMessage `json:"result"`
 }
 
+var telegramClient = &http.Client{Timeout: 35 * time.Second}
+
 func tgCall(method string, params map[string]any) (json.RawMessage, bool) {
 	buf, _ := json.Marshal(params)
 	u := fmt.Sprintf("https://api.telegram.org/bot%s/%s", botToken, method)
-	resp, err := http.Post(u, "application/json", strings.NewReader(string(buf)))
+	resp, err := telegramClient.Post(u, "application/json", strings.NewReader(string(buf)))
 	if err != nil {
-		log.Printf("telegram %s: %v", method, err)
+		log.Printf("telegram %s: request failed", method)
 		return nil, false
 	}
 	defer resp.Body.Close()
@@ -450,18 +470,19 @@ func send(chatID, text string, markup any) {
 }
 
 // notify шлёт владельцу (в сохранённый chat_id).
-func notify(st *Store, text string, preview bool) {
+func notify(st *Store, text string, preview bool) bool {
 	chatID := st.getSetting("chat_id")
 	if chatID == "" {
 		log.Printf("нет chat_id — напишите боту /start")
-		return
+		return false
 	}
-	tgCall("sendMessage", map[string]any{
+	_, ok := tgCall("sendMessage", map[string]any{
 		"chat_id":                  chatID,
 		"text":                     text,
 		"parse_mode":               "HTML",
 		"disable_web_page_preview": !preview,
 	})
+	return ok
 }
 
 func inlineKeyboard(rows ...[]map[string]any) map[string]any {
@@ -503,7 +524,9 @@ func sendItem(st *Store, topic string, it Item) {
 		fmt.Fprintf(&b, "\n\U0001f4cd %s", html.EscapeString(it.Geo))
 	}
 	fmt.Fprintf(&b, "\n%s", it.URL)
-	notify(st, b.String(), true)
+	st.mu.Lock()
+	st.Pending = append(st.Pending, pendingNotification{Text: b.String(), Preview: true})
+	st.mu.Unlock()
 }
 
 func sendPriceDrop(st *Store, topic string, it Item, old int) {
@@ -515,7 +538,9 @@ func sendPriceDrop(st *Store, topic string, it Item, old int) {
 		fmt.Fprintf(&b, " (−%s)", fmtPrice(old-it.Price))
 	}
 	fmt.Fprintf(&b, "\n%s", it.URL)
-	notify(st, b.String(), true)
+	st.mu.Lock()
+	st.Pending = append(st.Pending, pendingNotification{Text: b.String(), Preview: true})
+	st.mu.Unlock()
 }
 
 // ---------------------------------------------------------------------------
@@ -525,6 +550,9 @@ func sendPriceDrop(st *Store, topic string, it Item, old int) {
 var blockWarned sync.Map // topicID -> time.Time
 
 func scanTopic(ctx context.Context, st *Store, t Topic) {
+	st.scanMu.Lock()
+	defer st.scanMu.Unlock()
+	st.deliverPending()
 	body, blocked := fetch(ctx, sortByDate(t.URL))
 	if blocked {
 		if v, ok := blockWarned.Load(t.ID); !ok || time.Since(v.(time.Time)) > blockWarnTTL {
@@ -566,9 +594,8 @@ func scanTopic(ctx context.Context, st *Store, t Topic) {
 			drops = append(drops, drop{it, old})
 		}
 	}
-	st.flush()
-
 	if firstRun {
+		st.flush()
 		notify(st, fmt.Sprintf("\U0001f440 Начал следить за темой «%s». Сейчас в выдаче %d объявлений — "+
 			"буду присылать новые и сообщать о падении цены.", html.EscapeString(t.Name), len(items)), false)
 		log.Printf("[%s] первичная индексация: %d", t.Name, len(items))
@@ -577,12 +604,12 @@ func scanTopic(ctx context.Context, st *Store, t Topic) {
 
 	for i := len(fresh) - 1; i >= 0; i-- { // от старых к новым
 		sendItem(st, t.Name, fresh[i])
-		time.Sleep(time.Second)
 	}
 	for _, d := range drops {
 		sendPriceDrop(st, t.Name, d.it, d.old)
-		time.Sleep(time.Second)
 	}
+	st.flush()
+	st.deliverPending()
 	if len(fresh) > 0 || len(drops) > 0 {
 		log.Printf("[%s] новых: %d, подешевело: %d", t.Name, len(fresh), len(drops))
 	}
@@ -591,6 +618,9 @@ func scanTopic(ctx context.Context, st *Store, t Topic) {
 func watcherLoop(ctx context.Context, st *Store) {
 	log.Printf("слежу за %d темами, интервал %d сек", len(st.topics()), st.interval())
 	for {
+		st.scanMu.Lock()
+		st.deliverPending()
+		st.scanMu.Unlock()
 		for _, t := range st.topics() {
 			select {
 			case <-ctx.Done():
@@ -643,6 +673,9 @@ func startAdd(chatID string) {
 // handleFlow обрабатывает сообщение, если для чата идёт диалог. Возвращает true,
 // если сообщение «съедено» диалогом.
 func handleFlow(st *Store, chatID, text string) bool {
+	if !authorized(chatID) {
+		return false
+	}
 	flowsMu.Lock()
 	f, ok := flows[chatID]
 	flowsMu.Unlock()
@@ -667,7 +700,7 @@ func handleFlow(st *Store, chatID, text string) bool {
 		f.step = 1
 		send(chatID, "Теперь пришлите <b>ссылку на поиск Avito</b> (откройте поиск с фильтрами и скопируйте URL).", nil)
 	case 1:
-		if !strings.Contains(text, "avito.") || !strings.HasPrefix(text, "http") {
+		if !validAvitoURL(text) {
 			send(chatID, "Это не похоже на ссылку Avito. Пришлите URL вида https://www.avito.ru/...", nil)
 			return true
 		}
@@ -761,11 +794,19 @@ func runCheck(ctx context.Context, st *Store, chatID string) {
 }
 
 func handleCommand(ctx context.Context, st *Store, text, chatID string) {
+	if !authorized(chatID) || len(strings.Fields(text)) == 0 {
+		return
+	}
 	cmd := strings.ToLower(strings.TrimPrefix(strings.Fields(text)[0], "/"))
 	if i := strings.IndexByte(cmd, '@'); i >= 0 {
 		cmd = cmd[:i]
 	}
 	switch cmd {
+	case "cancel":
+		flowsMu.Lock()
+		delete(flows, chatID)
+		flowsMu.Unlock()
+		send(chatID, "Добавление темы отменено.", mainMenu())
 	case "start":
 		st.setSetting("chat_id", chatID)
 		send(chatID, "✅ Готово, буду писать сюда.\n\n"+helpText, mainMenu())
@@ -791,6 +832,9 @@ func handleCommand(ctx context.Context, st *Store, text, chatID string) {
 }
 
 func handleCallback(ctx context.Context, st *Store, data, chatID, cbID string) {
+	if !authorized(chatID) {
+		return
+	}
 	// мгновенно гасим «часики» на кнопке
 	tgCall("answerCallbackQuery", map[string]any{"callback_query_id": cbID})
 
@@ -927,7 +971,11 @@ func main() {
 	if botToken == "" {
 		log.Fatal("задайте переменную окружения BOT_TOKEN (токен от @BotFather)")
 	}
+	if id, err := strconv.ParseInt(ownerChatID, 10, 64); err != nil || id <= 0 {
+		log.Fatal("задайте OWNER_CHAT_ID: положительный числовой ID вашего личного чата Telegram")
+	}
 	st := openStore(stateFile)
+	st.setSetting("chat_id", ownerChatID)
 	st.seedIfEmpty()
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
