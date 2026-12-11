@@ -18,5 +18,7 @@ jobs:
         run: go vet ./...
       - name: Test
         run: go test ./...
+      - name: Test Actions history restoration
+        run: python3 scripts/test_restore_state.py
       - name: Build
         run: CGO_ENABLED=0 go build -ldflags="-s -w" -o avito-bot .

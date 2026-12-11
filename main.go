@@ -4,12 +4,12 @@
 // а также сообщает о падении цены на уже виденных объявлениях.
 // Без внешних зависимостей — только стандартная библиотека Go.
 //
-// Токен бота — в переменной окружения BOT_TOKEN. chat_id бот запоминает сам,
-// когда вы напишете ему /start. Темы можно задать в topics.json (начальный
+// Токен бота — в BOT_TOKEN, личный чат владельца — в OWNER_CHAT_ID.
+// Темы можно задать в topics.json (начальный
 // список) и дальше управлять ими прямо из чата: /add, /del, кнопки.
 //
 // Сборка:  go build -o avito-bot .
-// Запуск:  BOT_TOKEN=xxxx ./avito-bot
+// Запуск: OWNER_CHAT_ID=123456789 BOT_TOKEN=xxxx ./avito-bot
 package main
 
 import (
@@ -17,6 +17,7 @@ import (
 	crand "crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"flag"
 	"fmt"
 	"html"
 	"io"
@@ -549,7 +550,7 @@ func sendPriceDrop(st *Store, topic string, it Item, old int) {
 
 var blockWarned sync.Map // topicID -> time.Time
 
-func scanTopic(ctx context.Context, st *Store, t Topic) {
+func scanTopic(ctx context.Context, st *Store, t Topic) error {
 	st.scanMu.Lock()
 	defer st.scanMu.Unlock()
 	st.deliverPending()
@@ -558,20 +559,20 @@ func scanTopic(ctx context.Context, st *Store, t Topic) {
 		if v, ok := blockWarned.Load(t.ID); !ok || time.Since(v.(time.Time)) > blockWarnTTL {
 			blockWarned.Store(t.ID, time.Now())
 			notify(st, fmt.Sprintf("⚠️ Avito заблокировал запрос по теме «%s» (антибот/капча). "+
-				"Если бот на VPS — нужен жилой прокси (AVITO_PROXY) или запуск с домашнего IP.",
+				"Проверка отложена. Проверьте доступность поиска в браузере; ограничения источника не обходятся.",
 				html.EscapeString(t.Name)), false)
 		}
 		log.Printf("[%s] блокировка", t.Name)
-		return
+		return fmt.Errorf("источник ограничил доступ")
 	}
 	if body == "" {
-		return
+		return fmt.Errorf("не получен ответ источника")
 	}
 
 	items := parseItems(body)
 	if len(items) == 0 {
 		log.Printf("[%s] карточек не найдено (возможно, сменилась вёрстка Avito)", t.Name)
-		return
+		return fmt.Errorf("карточки не найдены: пустая выдача или изменение страницы")
 	}
 
 	firstRun := st.priceCount(t.ID) == 0
@@ -599,7 +600,7 @@ func scanTopic(ctx context.Context, st *Store, t Topic) {
 		notify(st, fmt.Sprintf("\U0001f440 Начал следить за темой «%s». Сейчас в выдаче %d объявлений — "+
 			"буду присылать новые и сообщать о падении цены.", html.EscapeString(t.Name), len(items)), false)
 		log.Printf("[%s] первичная индексация: %d", t.Name, len(items))
-		return
+		return nil
 	}
 
 	for i := len(fresh) - 1; i >= 0; i-- { // от старых к новым
@@ -613,6 +614,7 @@ func scanTopic(ctx context.Context, st *Store, t Topic) {
 	if len(fresh) > 0 || len(drops) > 0 {
 		log.Printf("[%s] новых: %d, подешевело: %d", t.Name, len(fresh), len(drops))
 	}
+	return nil
 }
 
 func watcherLoop(ctx context.Context, st *Store) {
@@ -968,6 +970,8 @@ func truncate(s string, n int) string {
 
 func main() {
 	log.SetFlags(log.Ltime)
+	once := flag.Bool("once", false, "проверить темы один раз без приёма команд Telegram")
+	flag.Parse()
 	if botToken == "" {
 		log.Fatal("задайте переменную окружения BOT_TOKEN (токен от @BotFather)")
 	}
@@ -980,6 +984,15 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	if *once {
+		deadline, cancel := context.WithTimeout(ctx, 8*time.Minute)
+		defer cancel()
+		if err := checkOnce(deadline, st); err != nil {
+			log.Fatal(err)
+		}
+		log.Print("разовая проверка завершена")
+		return
+	}
 
 	go watcherLoop(ctx, st)
 	log.Printf("бот запущен (%s); напишите ему /start в Telegram", version)

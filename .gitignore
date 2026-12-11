@@ -7,3 +7,6 @@ avito-bot
 state.json
 state.json.tmp
 *.db
+/statecrypt
+/state.enc
+/.state/
