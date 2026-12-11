@@ -1,5 +1,9 @@
 # Avito → Telegram watcher (Go)
 
+**[Запуск проверок по расписанию в GitHub Actions](GITHUB_ACTIONS.md)** — разовый
+режим `--once`, зашифрованная история и ручной запуск. Расписание включается
+после настройки секретов и переменной `AVITO_SCHEDULE_ENABLED`.
+
 [![CI](https://github.com/andrk774/avito-telegram-bot/actions/workflows/ci.yml/badge.svg)](https://github.com/andrk774/avito-telegram-bot/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/github/license/andrk774/avito-telegram-bot)](LICENSE)
 [![Go](https://img.shields.io/github/go-mod/go-version/andrk774/avito-telegram-bot)](go.mod)

@@ -1,0 +1,89 @@
+name: Check Avito searches
+
+on:
+  workflow_dispatch:
+    inputs:
+      initialize:
+        description: 'Первый запуск без истории (только если сохранённого состояния ещё нет)'
+        type: boolean
+        default: false
+  schedule:
+    - cron: '17,47 * * * *'
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: avito-watcher-state
+  cancel-in-progress: false
+
+jobs:
+  check:
+    if: github.event_name == 'workflow_dispatch' || vars.AVITO_SCHEDULE_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Build
+        run: |
+          go build -o avito-bot .
+          go build -o statecrypt ./cmd/statecrypt
+      - name: Validate configuration
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          OWNER_CHAT_ID: ${{ secrets.OWNER_CHAT_ID }}
+          STATE_ENCRYPTION_KEY: ${{ secrets.STATE_ENCRYPTION_KEY }}
+          AVITO_TOPICS_JSON: ${{ secrets.AVITO_TOPICS_JSON }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re
+          from pathlib import Path
+          for key in ('BOT_TOKEN','OWNER_CHAT_ID','STATE_ENCRYPTION_KEY','AVITO_TOPICS_JSON'):
+              if not os.environ.get(key): raise SystemExit('Missing repository secret: '+key)
+          if not re.fullmatch(r'[0-9a-fA-F]{64}', os.environ['STATE_ENCRYPTION_KEY']): raise SystemExit('STATE_ENCRYPTION_KEY must be 64 hex characters')
+          if not re.fullmatch(r'[1-9][0-9]*', os.environ['OWNER_CHAT_ID']): raise SystemExit('OWNER_CHAT_ID must be a positive integer')
+          config = json.loads(os.environ['AVITO_TOPICS_JSON'])
+          if not isinstance(config.get('topics'),list) or not 1 <= len(config['topics']) <= 30: raise SystemExit('Configure 1-30 topics')
+          Path('topics.json').write_text(json.dumps(config),encoding='utf-8')
+          PY
+      - name: Restore history
+        id: restore
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STATE_ENCRYPTION_KEY: ${{ secrets.STATE_ENCRYPTION_KEY }}
+          INITIALIZE_STATE: ${{ github.event_name == 'workflow_dispatch' && inputs.initialize && 'true' || 'false' }}
+        run: python3 scripts/restore-actions-state.py
+      - name: Check once
+        id: scan
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          OWNER_CHAT_ID: ${{ secrets.OWNER_CHAT_ID }}
+        shell: bash
+        run: |
+          if ./avito-bot --once > "$RUNNER_TEMP/watcher-private.log" 2>&1; then
+            echo 'One check completed. This does not establish permanent availability of the source.' >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo 'Check incomplete: source access, configuration or notification delivery failed. History will be preserved. Private topic names and request details are omitted from public logs.' >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+      - name: Encrypt history
+        id: encrypt
+        if: always() && steps.restore.outcome == 'success'
+        env:
+          STATE_ENCRYPTION_KEY: ${{ secrets.STATE_ENCRYPTION_KEY }}
+        run: |
+          test -f state.json
+          ./statecrypt encrypt state.json state.enc
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.encrypt.outcome == 'success'
+        with:
+          name: avito-state-v1
+          path: state.enc
+          retention-days: 30
+          if-no-files-found: error
