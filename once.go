@@ -28,7 +28,12 @@ func checkOnce(ctx context.Context, st *Store) error {
 	st.deliverPending()
 	st.scanMu.Unlock()
 	st.mu.Lock()
-	pending := len(st.Pending)
+	pending := 0
+	for _, notification := range st.Pending {
+		if !st.topicMutedLocked(notification.TopicID) {
+			pending++
+		}
+	}
 	st.mu.Unlock()
 	if failed > 0 || pending > 0 {
 		return fmt.Errorf("проверка не завершена: ошибок источника %d, уведомлений в очереди %d", failed, pending)
