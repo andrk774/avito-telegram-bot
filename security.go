@@ -28,6 +28,7 @@ func avitoRedirect(req *http.Request, via []*http.Request) error {
 }
 
 type pendingNotification struct {
+	TopicID string `json:"topic_id,omitempty"`
 	Text    string `json:"text"`
 	Preview bool   `json:"preview"`
 }
@@ -41,13 +42,24 @@ func (s *Store) deliverPending() {
 			s.mu.Unlock()
 			return
 		}
-		n := s.Pending[0]
+		index := -1
+		for i, pending := range s.Pending {
+			if !s.topicMutedLocked(pending.TopicID) {
+				index = i
+				break
+			}
+		}
+		if index < 0 {
+			s.mu.Unlock()
+			return
+		}
+		n := s.Pending[index]
 		s.mu.Unlock()
 		if !notify(s, n.Text, n.Preview) {
 			return
 		}
 		s.mu.Lock()
-		s.Pending = s.Pending[1:]
+		s.Pending = append(s.Pending[:index], s.Pending[index+1:]...)
 		s.save()
 		s.mu.Unlock()
 		time.Sleep(time.Second)

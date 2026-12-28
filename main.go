@@ -44,13 +44,16 @@ var version = "dev"
 // ---------------------------------------------------------------------------
 
 type Topic struct {
-	ID       string   `json:"id"`
-	Name     string   `json:"name"`
-	URL      string   `json:"url"`
-	MaxPrice int      `json:"max_price"`
-	MinPrice int      `json:"min_price"`
-	Include  []string `json:"include"`
-	Exclude  []string `json:"exclude"`
+	ID          string   `json:"id"`
+	Name        string   `json:"name"`
+	URL         string   `json:"url"`
+	MaxPrice    int      `json:"max_price"`
+	MinPrice    int      `json:"min_price"`
+	Include     []string `json:"include"`
+	Exclude     []string `json:"exclude"`
+	Muted       bool     `json:"muted,omitempty"`
+	LastChecked string   `json:"last_checked,omitempty"`
+	LastResult  string   `json:"last_result,omitempty"`
 }
 
 // seedConfig — формат topics.json (начальный список тем).
@@ -189,6 +192,13 @@ func (s *Store) delTopic(id string) (string, bool) {
 		if t.ID == id {
 			s.Topics = append(s.Topics[:i], s.Topics[i+1:]...)
 			delete(s.Prices, id)
+			pending := s.Pending[:0]
+			for _, notification := range s.Pending {
+				if notification.TopicID != id {
+					pending = append(pending, notification)
+				}
+			}
+			s.Pending = pending
 			s.save()
 			return t.Name, true
 		}
@@ -516,9 +526,9 @@ func fmtPrice(p int) string {
 	return string(out) + " ₽"
 }
 
-func sendItem(st *Store, topic string, it Item) {
+func sendItem(st *Store, topic Topic, it Item) {
 	var b strings.Builder
-	fmt.Fprintf(&b, "\U0001f195 <b>%s</b>\n", html.EscapeString(topic))
+	fmt.Fprintf(&b, "\U0001f195 <b>%s</b>\n", html.EscapeString(topic.Name))
 	fmt.Fprintf(&b, "%s\n", html.EscapeString(it.Title))
 	fmt.Fprintf(&b, "\U0001f4b0 %s", fmtPrice(it.Price))
 	if it.Geo != "" {
@@ -526,13 +536,13 @@ func sendItem(st *Store, topic string, it Item) {
 	}
 	fmt.Fprintf(&b, "\n%s", it.URL)
 	st.mu.Lock()
-	st.Pending = append(st.Pending, pendingNotification{Text: b.String(), Preview: true})
+	st.Pending = append(st.Pending, pendingNotification{TopicID: topic.ID, Text: b.String(), Preview: true})
 	st.mu.Unlock()
 }
 
-func sendPriceDrop(st *Store, topic string, it Item, old int) {
+func sendPriceDrop(st *Store, topic Topic, it Item, old int) {
 	var b strings.Builder
-	fmt.Fprintf(&b, "\U0001f4c9 <b>Цена упала — %s</b>\n", html.EscapeString(topic))
+	fmt.Fprintf(&b, "\U0001f4c9 <b>Цена упала — %s</b>\n", html.EscapeString(topic.Name))
 	fmt.Fprintf(&b, "%s\n", html.EscapeString(it.Title))
 	fmt.Fprintf(&b, "было %s → стало <b>%s</b>", fmtPrice(old), fmtPrice(it.Price))
 	if it.Price >= 0 && old > 0 {
@@ -540,7 +550,7 @@ func sendPriceDrop(st *Store, topic string, it Item, old int) {
 	}
 	fmt.Fprintf(&b, "\n%s", it.URL)
 	st.mu.Lock()
-	st.Pending = append(st.Pending, pendingNotification{Text: b.String(), Preview: true})
+	st.Pending = append(st.Pending, pendingNotification{TopicID: topic.ID, Text: b.String(), Preview: true})
 	st.mu.Unlock()
 }
 
@@ -550,13 +560,26 @@ func sendPriceDrop(st *Store, topic string, it Item, old int) {
 
 var blockWarned sync.Map // topicID -> time.Time
 
-func scanTopic(ctx context.Context, st *Store, t Topic) error {
+func scanTopic(ctx context.Context, st *Store, t Topic) (result error) {
 	st.scanMu.Lock()
 	defer st.scanMu.Unlock()
+	found := false
+	for _, current := range st.topics() {
+		if current.ID == t.ID {
+			t = current
+			found = true
+			break
+		}
+	}
+	// A scheduled snapshot can outlive removal while waiting for scanMu.
+	if !found {
+		return nil
+	}
+	defer func() { st.recordTopicCheck(t.ID, result) }()
 	st.deliverPending()
 	body, blocked := fetch(ctx, sortByDate(t.URL))
 	if blocked {
-		if v, ok := blockWarned.Load(t.ID); !ok || time.Since(v.(time.Time)) > blockWarnTTL {
+		if v, ok := blockWarned.Load(t.ID); !t.Muted && (!ok || time.Since(v.(time.Time)) > blockWarnTTL) {
 			blockWarned.Store(t.ID, time.Now())
 			notify(st, fmt.Sprintf("⚠️ Avito заблокировал запрос по теме «%s» (антибот/капча). "+
 				"Проверка отложена. Проверьте доступность поиска в браузере; ограничения источника не обходятся.",
@@ -597,17 +620,21 @@ func scanTopic(ctx context.Context, st *Store, t Topic) error {
 	}
 	if firstRun {
 		st.flush()
-		notify(st, fmt.Sprintf("\U0001f440 Начал следить за темой «%s». Сейчас в выдаче %d объявлений — "+
-			"буду присылать новые и сообщать о падении цены.", html.EscapeString(t.Name), len(items)), false)
+		if !t.Muted {
+			notify(st, fmt.Sprintf("\U0001f440 Начал следить за темой «%s». Сейчас в выдаче %d объявлений — "+
+				"буду присылать новые и сообщать о падении цены.", html.EscapeString(t.Name), len(items)), false)
+		}
 		log.Printf("[%s] первичная индексация: %d", t.Name, len(items))
 		return nil
 	}
 
-	for i := len(fresh) - 1; i >= 0; i-- { // от старых к новым
-		sendItem(st, t.Name, fresh[i])
+	for i := len(fresh) - 1; i >= 0 && !t.Muted; i-- { // от старых к новым
+		sendItem(st, t, fresh[i])
 	}
 	for _, d := range drops {
-		sendPriceDrop(st, t.Name, d.it, d.old)
+		if !t.Muted {
+			sendPriceDrop(st, t, d.it, d.old)
+		}
 	}
 	st.flush()
 	st.deliverPending()
@@ -768,7 +795,7 @@ func listText(st *Store) (string, map[string]any) {
 			tail = " — " + strings.Join(ex, "; ")
 		}
 		fmt.Fprintf(&b, "\n• %s", html.EscapeString(t.Name+tail))
-		rows = append(rows, []map[string]any{btn("🗑 "+truncate(t.Name, 24), "del:"+t.ID)})
+		rows = append(rows, []map[string]any{btn("Открыть "+truncate(t.Name, 24), "topic:"+t.ID), btn("🗑", "del:"+t.ID)})
 	}
 	return b.String(), inlineKeyboard(rows...)
 }
@@ -841,6 +868,12 @@ func handleCallback(ctx context.Context, st *Store, data, chatID, cbID string) {
 	tgCall("answerCallbackQuery", map[string]any{"callback_query_id": cbID})
 
 	switch {
+	case strings.HasPrefix(data, "topic:"):
+		sendTopicCard(st, strings.TrimPrefix(data, "topic:"), chatID)
+	case strings.HasPrefix(data, "mute:") || strings.HasPrefix(data, "unmute:"):
+		action, id, _ := strings.Cut(data, ":")
+		st.setTopicMuted(id, action == "mute")
+		sendTopicCard(st, id, chatID)
 	case data == "list":
 		txt, kb := listText(st)
 		send(chatID, txt, kb)
