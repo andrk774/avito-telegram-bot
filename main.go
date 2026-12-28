@@ -192,6 +192,13 @@ func (s *Store) delTopic(id string) (string, bool) {
 		if t.ID == id {
 			s.Topics = append(s.Topics[:i], s.Topics[i+1:]...)
 			delete(s.Prices, id)
+			pending := s.Pending[:0]
+			for _, notification := range s.Pending {
+				if notification.TopicID != id {
+					pending = append(pending, notification)
+				}
+			}
+			s.Pending = pending
 			s.save()
 			return t.Name, true
 		}
@@ -556,11 +563,17 @@ var blockWarned sync.Map // topicID -> time.Time
 func scanTopic(ctx context.Context, st *Store, t Topic) (result error) {
 	st.scanMu.Lock()
 	defer st.scanMu.Unlock()
+	found := false
 	for _, current := range st.topics() {
 		if current.ID == t.ID {
 			t = current
+			found = true
 			break
 		}
+	}
+	// A scheduled snapshot can outlive removal while waiting for scanMu.
+	if !found {
+		return nil
 	}
 	defer func() { st.recordTopicCheck(t.ID, result) }()
 	st.deliverPending()

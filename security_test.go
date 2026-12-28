@@ -87,6 +87,7 @@ func TestNotificationRetryAfterRestart(t *testing.T) {
 	st.setSetting("chat_id", "123")
 	st.see("topic", "old", 200)
 	topic := Topic{ID: "topic", URL: "https://www.avito.ru/"}
+	st.addTopic(topic)
 	scanTopic(context.Background(), st, topic)
 	if attempts != 1 || len(st.Pending) != 1 {
 		t.Fatal("failed notification not queued")

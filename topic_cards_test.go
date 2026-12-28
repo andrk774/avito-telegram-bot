@@ -70,3 +70,34 @@ func TestMutedPendingDoesNotBlockOtherTopicAndSurvivesRestart(t *testing.T) {
 		t.Fatal("held message not delivered")
 	}
 }
+
+func TestDeletingMutedTopicCancelsItsPendingAndStaleScan(t *testing.T) {
+	oldTG, oldHTTP := telegramClient, httpClient
+	defer func() { telegramClient = oldTG; httpClient = oldHTTP }()
+	telegramClient = &http.Client{Transport: mockTransport(func(*http.Request) (*http.Response, error) {
+		t.Fatal("deleted muted topic sent a notification")
+		return nil, nil
+	})}
+	httpClient = &http.Client{Transport: mockTransport(func(*http.Request) (*http.Response, error) {
+		t.Fatal("deleted topic snapshot was fetched")
+		return nil, nil
+	})}
+	file := filepath.Join(t.TempDir(), "state.json")
+	st := openStore(file)
+	removed := Topic{ID: "removed", Name: "old", Muted: true, URL: "https://www.avito.ru/"}
+	st.addTopic(removed)
+	st.addTopic(Topic{ID: "keep", Muted: true})
+	st.setSetting("chat_id", "123")
+	st.Pending = []pendingNotification{{TopicID: "removed", Text: "cancel"}, {TopicID: "keep", Text: "keep"}, {Text: "legacy"}}
+	st.flush()
+	if _, ok := st.delTopic(removed.ID); !ok {
+		t.Fatal("topic not deleted")
+	}
+	st = openStore(file)
+	if len(st.Pending) != 2 || st.Pending[0].Text != "keep" || st.Pending[1].Text != "legacy" {
+		t.Fatal("deletion did not remove only the associated queue entries")
+	}
+	if err := scanTopic(context.Background(), st, removed); err != nil {
+		t.Fatal(err)
+	}
+}
