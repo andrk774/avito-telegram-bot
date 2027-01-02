@@ -452,9 +452,21 @@ type tgResp struct {
 var telegramClient = &http.Client{Timeout: 35 * time.Second}
 
 func tgCall(method string, params map[string]any) (json.RawMessage, bool) {
+	return tgCallContext(context.Background(), method, params)
+}
+
+func tgCallContext(ctx context.Context, method string, params map[string]any) (json.RawMessage, bool) {
+	if ctx.Err() != nil {
+		return nil, false
+	}
 	buf, _ := json.Marshal(params)
 	u := fmt.Sprintf("https://api.telegram.org/bot%s/%s", botToken, method)
-	resp, err := telegramClient.Post(u, "application/json", strings.NewReader(string(buf)))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, strings.NewReader(string(buf)))
+	if err != nil {
+		return nil, false
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := telegramClient.Do(req)
 	if err != nil {
 		log.Printf("telegram %s: request failed", method)
 		return nil, false
@@ -481,13 +493,13 @@ func send(chatID, text string, markup any) {
 }
 
 // notify шлёт владельцу (в сохранённый chat_id).
-func notify(st *Store, text string, preview bool) bool {
+func notify(ctx context.Context, st *Store, text string, preview bool) bool {
 	chatID := st.getSetting("chat_id")
 	if chatID == "" {
 		log.Printf("нет chat_id — напишите боту /start")
 		return false
 	}
-	_, ok := tgCall("sendMessage", map[string]any{
+	_, ok := tgCallContext(ctx, "sendMessage", map[string]any{
 		"chat_id":                  chatID,
 		"text":                     text,
 		"parse_mode":               "HTML",
@@ -575,13 +587,19 @@ func scanTopic(ctx context.Context, st *Store, t Topic) (result error) {
 	if !found {
 		return nil
 	}
+	st.deliverPending(ctx)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	defer func() { st.recordTopicCheck(t.ID, result) }()
-	st.deliverPending()
 	body, blocked := fetch(ctx, sortByDate(t.URL))
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if blocked {
 		if v, ok := blockWarned.Load(t.ID); !t.Muted && (!ok || time.Since(v.(time.Time)) > blockWarnTTL) {
 			blockWarned.Store(t.ID, time.Now())
-			notify(st, fmt.Sprintf("⚠️ Avito заблокировал запрос по теме «%s» (антибот/капча). "+
+			notify(ctx, st, fmt.Sprintf("⚠️ Avito заблокировал запрос по теме «%s» (антибот/капча). "+
 				"Проверка отложена. Проверьте доступность поиска в браузере; ограничения источника не обходятся.",
 				html.EscapeString(t.Name)), false)
 		}
@@ -621,11 +639,11 @@ func scanTopic(ctx context.Context, st *Store, t Topic) (result error) {
 	if firstRun {
 		st.flush()
 		if !t.Muted {
-			notify(st, fmt.Sprintf("\U0001f440 Начал следить за темой «%s». Сейчас в выдаче %d объявлений — "+
+			notify(ctx, st, fmt.Sprintf("\U0001f440 Начал следить за темой «%s». Сейчас в выдаче %d объявлений — "+
 				"буду присылать новые и сообщать о падении цены.", html.EscapeString(t.Name), len(items)), false)
 		}
 		log.Printf("[%s] первичная индексация: %d", t.Name, len(items))
-		return nil
+		return ctx.Err()
 	}
 
 	for i := len(fresh) - 1; i >= 0 && !t.Muted; i-- { // от старых к новым
@@ -637,18 +655,18 @@ func scanTopic(ctx context.Context, st *Store, t Topic) (result error) {
 		}
 	}
 	st.flush()
-	st.deliverPending()
+	st.deliverPending(ctx)
 	if len(fresh) > 0 || len(drops) > 0 {
 		log.Printf("[%s] новых: %d, подешевело: %d", t.Name, len(fresh), len(drops))
 	}
-	return nil
+	return ctx.Err()
 }
 
 func watcherLoop(ctx context.Context, st *Store) {
 	log.Printf("слежу за %d темами, интервал %d сек", len(st.topics()), st.interval())
 	for {
 		st.scanMu.Lock()
-		st.deliverPending()
+		st.deliverPending(ctx)
 		st.scanMu.Unlock()
 		for _, t := range st.topics() {
 			select {

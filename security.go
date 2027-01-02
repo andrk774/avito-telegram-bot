@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -35,8 +36,8 @@ type pendingNotification struct {
 
 // Caller holds scanMu. Persist before delivery; retain failed messages across restarts.
 // Delivery is at least once: a crash after Telegram accepted a message may duplicate it.
-func (s *Store) deliverPending() {
-	for {
+func (s *Store) deliverPending(ctx context.Context) {
+	for ctx.Err() == nil {
 		s.mu.Lock()
 		if len(s.Pending) == 0 {
 			s.mu.Unlock()
@@ -55,13 +56,15 @@ func (s *Store) deliverPending() {
 		}
 		n := s.Pending[index]
 		s.mu.Unlock()
-		if !notify(s, n.Text, n.Preview) {
+		if !notify(ctx, s, n.Text, n.Preview) {
 			return
 		}
 		s.mu.Lock()
 		s.Pending = append(s.Pending[:index], s.Pending[index+1:]...)
 		s.save()
 		s.mu.Unlock()
-		time.Sleep(time.Second)
+		if !sleepCtx(ctx, time.Second) {
+			return
+		}
 	}
 }
