@@ -24,9 +24,15 @@ func checkOnce(ctx context.Context, st *Store) error {
 			return ctx.Err()
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	st.scanMu.Lock()
-	st.deliverPending()
+	st.deliverPending(ctx)
 	st.scanMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	st.mu.Lock()
 	pending := 0
 	for _, notification := range st.Pending {

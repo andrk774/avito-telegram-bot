@@ -56,7 +56,7 @@ func TestMutedPendingDoesNotBlockOtherTopicAndSurvivesRestart(t *testing.T) {
 	st.Pending = []pendingNotification{{TopicID: "muted", Text: "held"}, {TopicID: "live", Text: "deliver"}}
 	st.flush()
 	st.scanMu.Lock()
-	st.deliverPending()
+	st.deliverPending(t.Context())
 	st.scanMu.Unlock()
 	if calls != 1 || len(st.Pending) != 1 || st.Pending[0].Text != "held" {
 		t.Fatal("queue lost or blocked")
@@ -64,7 +64,7 @@ func TestMutedPendingDoesNotBlockOtherTopicAndSurvivesRestart(t *testing.T) {
 	st = openStore(file)
 	st.setTopicMuted("muted", false)
 	st.scanMu.Lock()
-	st.deliverPending()
+	st.deliverPending(t.Context())
 	st.scanMu.Unlock()
 	if calls != 2 || len(st.Pending) != 0 {
 		t.Fatal("held message not delivered")
